@@ -38,6 +38,7 @@ import org.jboss.galleon.util.LayoutUtils;
 import org.jboss.galleon.util.StringUtils;
 import org.wildfly.galleon.plugin.config.CopyArtifact;
 
+import static org.wildfly.galleon.plugin.WfInstallPlugin.INCOMPLETE_COORDS_IN_SBOM;
 import static org.wildfly.galleon.plugin.WfInstallPlugin.SKIP_IN_SBOM;
 /**
  *
@@ -160,8 +161,11 @@ public class Utils {
                 expressions = expressions.substring(0, defValueSeparator);
             }
             // Artifact with not fully defined coordinates
-            if (defaultValue == null && !includeIncompleteCoords) {
-                artifact.addMetadata(SKIP_IN_SBOM, "true");
+            if (defaultValue == null) {
+                artifact.addMetadata(INCOMPLETE_COORDS_IN_SBOM, "true");
+                if (!includeIncompleteCoords) {
+                    artifact.addMetadata(SKIP_IN_SBOM, "true");
+                }
             }
             String[] split = expressions.split(",", -1);
             String value;
@@ -206,7 +210,7 @@ public class Utils {
     }
 
     static void resolveArtifact(String coords, MavenArtifact artifact, boolean channelArtifactResolution) throws ProvisioningException {
-        resolveArtifact(coords, artifact, channelArtifactResolution, false);
+        resolveArtifact(coords, artifact, channelArtifactResolution, true);
     }
 
     static void resolveArtifact(String coords, MavenArtifact artifact, boolean channelArtifactResolution, boolean includeIncompleteCoords) throws ProvisioningException {

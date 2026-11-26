@@ -93,7 +93,10 @@ public class WfInstallPlugin extends ProvisioningPluginWithOptions implements In
     private static ThreadLocal<Map<MavenArtifact, MavenArtifact>> threadContext = new ThreadLocal<>();
     // If tooling used for provisioning has wildfly channels setup, the artifacts must be resolved from the channel
     public static final String REQUIRES_CHANNEL_FOR_ARTIFACT_RESOLUTION_PROPERTY = "org.wildfly.plugins.galleon.all.artifact.requires.channel.resolution";
+    // Artifact that must not be reported in the SBOM, unless the release has a CPE (see INCOMPLETE_COORDS_IN_SBOM).
     public static final String SKIP_IN_SBOM = "org.wildfly.plugins.galleon.sbom.skip";
+    // Artifact whose coordinates are not completely defined in the feature-pack.
+    public static final String INCOMPLETE_COORDS_IN_SBOM = "org.wildfly.plugins.galleon.sbom.incomplete";
     public static final String ARTIFACT_FP_PRODUCER_SPEC = "org.wildfly.plugins.galleon.fp.producer.spec";
     private static final String TRACK_MODULES_BUILD = "JBMODULES";
     private static final String TRACK_COPY_CONFIGS = "JBCOPYCONFIGS";
@@ -115,29 +118,61 @@ public class WfInstallPlugin extends ProvisioningPluginWithOptions implements In
     class PluginComponentsFilter implements ComponentsFilter {
 
         @Override
-        public boolean includeMavenArtifact(MavenArtifact artifact, ProductRelease release) {
-            if (isNullCpe(release)) {
-                return true;
-            }
-            return isIncluded(artifact.getMetadata().get(ARTIFACT_FP_PRODUCER_SPEC));
+        public Placement placeMavenArtifact(MavenArtifact artifact, ProductRelease release) {
+            return placeArtifact(release, artifact.getMetadata(), featurePackSboms);
         }
 
         @Override
-        public boolean includeShaded(String shadedName, ProductRelease release) {
-            if (isNullCpe(release)) {
-                return true;
+        public Placement placeShaded(String shadedName, ProductRelease release) {
+            return place(release, shadedToProducers.get(shadedName), featurePackSboms);
+        }
+    }
+
+    /*
+     * Artifacts whose coordinates are not completely defined in the feature-pack:
+     * - When the feature-pack asked not to report them (include-incomplete-coords-artifacts-in-sbom is false),
+     *   they are not reported.
+     * - When the release has no CPE, they belong to the product.
+     * - When the release has a CPE, they are not part of the product (nor of the framework of their feature-pack),
+     *   they are provided by the framework of the components selected by the user at provisioning time.
+     * Other artifacts are placed according to {@link #place}.
+     */
+    static ComponentsFilter.Placement placeArtifact(ProductRelease release, Map<String, String> metadata,
+            Map<String, FeaturePackSbom> featurePackSboms) {
+        final String spec = metadata.get(ARTIFACT_FP_PRODUCER_SPEC);
+        if (metadata.containsKey(INCOMPLETE_COORDS_IN_SBOM)) {
+            if (Boolean.parseBoolean(metadata.get(SKIP_IN_SBOM))) {
+                return ComponentsFilter.Placement.EXCLUDED;
             }
-            return isIncluded(shadedToProducers.get(shadedName));
+            if (release != null && release.cpe() != null) {
+                return ComponentsFilter.Placement.framework(FrameworkInfo.ofUserSelection(release.version()));
+            }
         }
+        return place(release, spec, featurePackSboms);
+    }
 
-        private boolean isNullCpe(ProductRelease release) {
-           return release == null || release.cpe() == null;
+    /*
+     * When the release has no CPE, everything belongs to the product.
+     * When the release has a CPE:
+     * - Feature-packs whose CPE resolution mode is not local share the product CPE and belong to the product.
+     * - Local (or no mode) feature-packs with their own identity are frameworks that provide their artifacts.
+     * - Other local (or no mode) feature-packs are not reported.
+     * - Components whose feature-pack is unknown (no producer spec, or no SBOM information) are not reported.
+     */
+    static ComponentsFilter.Placement place(ProductRelease release, String spec,
+            Map<String, FeaturePackSbom> featurePackSboms) {
+        if (release == null || release.cpe() == null) {
+            return ComponentsFilter.Placement.PRODUCT;
         }
-
-        private boolean isIncluded(String spec) {
-            CpeResolutionMode mode = cpeResolutionModes.get(spec);
-            return mode != null && !mode.equals(CpeResolutionMode.LOCAL);
+        final FeaturePackSbom sbom = spec == null ? null : featurePackSboms.get(spec);
+        if (sbom == null) {
+            return ComponentsFilter.Placement.EXCLUDED;
         }
+        if (sbom.mode() != null && !CpeResolutionMode.LOCAL.equals(sbom.mode())) {
+            return ComponentsFilter.Placement.PRODUCT;
+        }
+        return sbom.framework() == null ? ComponentsFilter.Placement.EXCLUDED
+                : ComponentsFilter.Placement.framework(sbom.framework());
     }
 
     private static final String CONFIG_GEN_METHOD = "generate";
@@ -276,7 +311,15 @@ public class WfInstallPlugin extends ProvisioningPluginWithOptions implements In
     private final Map<String, String> resolvedVersionsProperties = new HashMap<>();
     private Map<ProducerSpec, WildFlyChannelResolutionMode> channelResolutionModes = new LinkedHashMap<>();
     private Map<ProducerSpec, Boolean> sbomIncludeIncompleteArtifacts = new LinkedHashMap<>();
-    private Map<String, CpeResolutionMode> cpeResolutionModes = new LinkedHashMap<>();
+    /**
+     * The SBOM information of a feature-pack, as set when it was built.
+     * @param mode the CPE resolution mode, null if not set.
+     * @param framework the identity of the feature-pack when it is reported as a framework, null otherwise.
+     * Only a {@link CpeResolutionMode#LOCAL} feature-pack can have one.
+     */
+    record FeaturePackSbom(CpeResolutionMode mode, FrameworkInfo framework) {
+    }
+    private Map<String, FeaturePackSbom> featurePackSboms = new LinkedHashMap<>();
     private final Map<String, String> shadedToProducers = new HashMap<>();
     private Map<String, ProducerSpec> gaToProducer = new HashMap<>();
     private final Map<String, ShadedModel> shadedPackages = new HashMap<>();
@@ -649,16 +692,24 @@ public class WfInstallPlugin extends ProvisioningPluginWithOptions implements In
 
                 final Path sbomPropsPath = wfRes.resolve(WfConstants.WILDFLY_SBOM_PROPERTIES);
                 if (Files.exists(sbomPropsPath)) {
-                    final Map<String, String> sbomProps = Utils.readProperties(sbomPropsPath);
-                    if (Boolean.parseBoolean(sbomProps.get(WfConstants.WILDFLY_SBOM_INCLUDE_INCOMPLETE_COORDS_ARTIFACTS))) {
+                    final Map<String, String> sbomProps = readSbomProperties(sbomPropsPath);
+                    final String includeIncomplete = sbomProps.get(WfConstants.WILDFLY_SBOM_INCLUDE_INCOMPLETE_COORDS_ARTIFACTS);
+                    if (includeIncomplete != null) {
                         sbomIncludeIncompleteArtifacts = CollectionUtils.put(sbomIncludeIncompleteArtifacts,
-                                fp.getFPID().getProducer(), true);
+                                fp.getFPID().getProducer(), Boolean.parseBoolean(includeIncomplete));
                     }
                     String mode = sbomProps.get(WfConstants.WILDFLY_SBOM_CPE_RESOLUTION_MODE);
+                    CpeResolutionMode resMode = null;
                     if (mode != null) {
-                        cpeResolutionModes = CollectionUtils.put(cpeResolutionModes,
-                                fp.getFPID().getProducer().toString(), CpeResolutionMode.valueOf(mode));
+                        resMode = CpeResolutionMode.valueOf(mode);
                     }
+                    String cpe = sbomProps.get(WfConstants.WILDFLY_SBOM_CPE);
+                    String name = sbomProps.get(WfConstants.WILDFLY_SBOM_NAME);
+                    String purl = sbomProps.get(WfConstants.WILDFLY_SBOM_PURL);
+                    String publisher = sbomProps.get(WfConstants.WILDFLY_SBOM_PUBLISHER);
+                    featurePackSboms = CollectionUtils.put(featurePackSboms, fp.getFPID().getProducer().toString(),
+                            new FeaturePackSbom(resMode,
+                                    FrameworkInfo.of(resMode, cpe, name, purl, publisher, fp.getFPID().getBuild())));
                 }
 
                 if(fp.containsPackage(WfConstants.DOCS_SCHEMA)) {
@@ -776,7 +827,7 @@ public class WfInstallPlugin extends ProvisioningPluginWithOptions implements In
                             artifacts.add(configGenArtifact);
                             MavenArtifact launcherArtifact = Utils.toArtifactCoords(mergedArtifactVersions, WILDFLY_LAUNCHER_GA,
                                     false, channelArtifactResolution, requireChannel(gaToProducer.get(WILDFLY_LAUNCHER_GA)),
-                                    includeIncompleteCoords(gaToProducer.get(CONFIG_GEN_GA)), gaToProducer.get(CONFIG_GEN_GA));
+                                    includeIncompleteCoords(gaToProducer.get(WILDFLY_LAUNCHER_GA)), gaToProducer.get(WILDFLY_LAUNCHER_GA));
                             artifacts.add(launcherArtifact);
                             artifactGroupResolver.resolve(artifacts);
                             cp[0] = configGenArtifact.getPath().toUri().toURL();
@@ -1494,6 +1545,24 @@ public class WfInstallPlugin extends ProvisioningPluginWithOptions implements In
         return requireChannel(gaToProducer.get(artifactGA));
     }
 
+    /*
+     * The file is written with Properties.store, that escapes characters such as ':' or '='.
+     * Properties.load is required to get the original values (e.g.: for cpe and purl).
+     */
+    private static Map<String, String> readSbomProperties(Path propsFile) throws ProvisioningException {
+        final Properties props = new Properties();
+        try (BufferedReader reader = Files.newBufferedReader(propsFile)) {
+            props.load(reader);
+        } catch (IOException e) {
+            throw new ProvisioningException(Errors.readFile(propsFile), e);
+        }
+        final Map<String, String> map = new HashMap<>();
+        for (String key : props.stringPropertyNames()) {
+            map.put(key, props.getProperty(key));
+        }
+        return map;
+    }
+
     boolean requireChannel(ProducerSpec spec) {
         WildFlyChannelResolutionMode mode = channelResolutionModes.get(spec);
         boolean requireChannel = false;
@@ -1506,7 +1575,7 @@ public class WfInstallPlugin extends ProvisioningPluginWithOptions implements In
     boolean includeIncompleteCoords(ProducerSpec spec) {
         Boolean include = sbomIncludeIncompleteArtifacts.get(spec);
         if (include == null) {
-           include = false;
+           include = true;
         }
         return include;
     }
