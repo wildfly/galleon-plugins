@@ -51,11 +51,11 @@ public class ShadedComponentFilterTestCase {
     }
 
     private void setCpeResolutionMode(CpeResolutionMode mode) throws Exception {
-        final Field field = WfInstallPlugin.class.getDeclaredField("cpeResolutionModes");
+        final Field field = WfInstallPlugin.class.getDeclaredField("featurePackSboms");
         field.setAccessible(true);
-        final Map<String, CpeResolutionMode> modes = new LinkedHashMap<>();
-        modes.put(PRODUCER.toString(), mode);
-        field.set(plugin, modes);
+        final Map<String, WfInstallPlugin.FeaturePackSbom> sboms = new LinkedHashMap<>();
+        sboms.put(PRODUCER.toString(), new WfInstallPlugin.FeaturePackSbom(mode, null));
+        field.set(plugin, sboms);
     }
 
     private String shadedName() {
@@ -65,26 +65,26 @@ public class ShadedComponentFilterTestCase {
     @Test
     public void shadedWithoutRegisteredProducerIsNotReportedWhenCpeIsSet() throws Exception {
         setCpeResolutionMode(CpeResolutionMode.SERVER_PRODUCT_CONF);
-        assertFalse(filter.includeShaded(shadedName(), RELEASE_WITH_CPE));
+        assertFalse(filter.placeShaded(shadedName(), RELEASE_WITH_CPE).included());
     }
 
     @Test
     public void shadedOfServerFeaturePackIsReportedWhenCpeIsSet() throws Exception {
         setCpeResolutionMode(CpeResolutionMode.SERVER_PRODUCT_CONF);
         plugin.registerShadedProducer(SHADED_LOCATION, PRODUCER);
-        assertTrue(filter.includeShaded(shadedName(), RELEASE_WITH_CPE));
+        assertTrue(filter.placeShaded(shadedName(), RELEASE_WITH_CPE).included());
     }
 
     @Test
     public void shadedOfLocalFeaturePackIsNotReportedWhenCpeIsSet() throws Exception {
         setCpeResolutionMode(CpeResolutionMode.LOCAL);
         plugin.registerShadedProducer(SHADED_LOCATION, PRODUCER);
-        assertFalse(filter.includeShaded(shadedName(), RELEASE_WITH_CPE));
+        assertFalse(filter.placeShaded(shadedName(), RELEASE_WITH_CPE).included());
     }
 
     @Test
     public void shadedIsReportedWhenNoCpe() throws Exception {
         setCpeResolutionMode(CpeResolutionMode.LOCAL);
-        assertTrue(filter.includeShaded(shadedName(), RELEASE_WITHOUT_CPE));
+        assertTrue(filter.placeShaded(shadedName(), RELEASE_WITHOUT_CPE).included());
     }
 }

@@ -523,10 +523,12 @@ public class UtilsTestCase {
                 Assert.assertEquals(val3, artifact.getVersion());
                 Assert.assertEquals(val4, artifact.getClassifier());
                 Assert.assertEquals(val5, artifact.getExtension());
-                Assert.assertEquals("true", artifact.getMetadata().get(SKIP_IN_SBOM));
+                Assert.assertFalse(artifact.getMetadata().containsKey(SKIP_IN_SBOM));
+                Assert.assertEquals("true", artifact.getMetadata().get(WfInstallPlugin.INCOMPLETE_COORDS_IN_SBOM));
                 MavenArtifact artifact2 = new MavenArtifact();
-                Utils.resolveArtifact(val, artifact2, false, true);
-                Assert.assertFalse(artifact2.getMetadata().containsKey(SKIP_IN_SBOM));
+                Utils.resolveArtifact(val, artifact2, false, false);
+                Assert.assertEquals("true", artifact2.getMetadata().get(SKIP_IN_SBOM));
+                Assert.assertEquals("true", artifact2.getMetadata().get(WfInstallPlugin.INCOMPLETE_COORDS_IN_SBOM));
             } finally {
                 System.clearProperty(prop1);
                 System.clearProperty(prop2);
