@@ -128,6 +128,21 @@ public class ArtifactRecorderTestCase {
                 Files.exists(cacheDir.resolve("test-one-1.0.0.jar")));
     }
 
+    @Test
+    public void recordToolDependencyResultsInCopySavedInCache() throws Exception {
+        final MavenArtifact tool = mavenArtifact("org.test", "test-tool");
+        tool.setPath(createArtifactFile("resolved/test-tool.jar"));
+
+        recorder.recordToolDependency(tool);
+
+        recorder.writeManifest();
+
+        assertRecordedArtifactContainOnly("org.test:test-tool:jar:1.0.0::*::cache/test-tool-1.0.0.jar");
+
+        assertTrue("File expected to exist, but not found: " + cacheDir.resolve("test-tool-1.0.0.jar"),
+                Files.exists(cacheDir.resolve("test-tool-1.0.0.jar")));
+    }
+
     private void assertRecordedArtifactContainOnly(String... lines) throws IOException {
         final List<String> artifactList = Files.readAllLines(cacheDir.resolve(ArtifactsTxtRecorder.ARTIFACT_LIST_FILE));
 
