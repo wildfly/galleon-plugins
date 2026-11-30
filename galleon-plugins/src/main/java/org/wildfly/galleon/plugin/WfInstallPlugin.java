@@ -1072,6 +1072,9 @@ public class WfInstallPlugin extends ProvisioningPluginWithOptions implements In
                     includeIncompleteCoords(gaToProducer.get(CONFIG_GEN_GA)), gaToProducer.get(CONFIG_GEN_GA));
             artifactResolver.resolve(artifact);
             if (artifactRecorder.isPresent()) {
+                // config-gen is a provisioning tool: it must be cached but is not part of the distribution,
+                // it must not be recorded in the SBOM.
+                artifact.addMetadata(SKIP_IN_SBOM, "true");
                 artifactRecorder.get().cache(artifact, artifact.getPath());
             }
             urls.add(artifact.getPath().toUri().toURL());
@@ -1448,7 +1451,13 @@ public class WfInstallPlugin extends ProvisioningPluginWithOptions implements In
         }
         final String version = pkg.getFeaturePackRuntime().getFPID().getBuild();
         final List<MavenArtifact> dependencies = getShadedDependencyCoords(model, pkg);
+        registerShadedProducer(toLocation, pkg.getFeaturePackFPID().getProducer());
         sbomGenerator.recordShadedComponent(toLocation, version, jarTarget, dependencies);
+    }
+
+    // The shaded component is attributed to its feature-pack, used to decide if it is reported in the SBOM.
+    void registerShadedProducer(String toLocation, ProducerSpec producer) {
+        shadedToProducers.put(SbomArtifactRecorder.deriveShadedName(toLocation), producer.toString());
     }
 
     private List<MavenArtifact> getShadedDependencyCoords(ShadedModel model, PackageRuntime pkg) {
@@ -1979,7 +1988,7 @@ public class WfInstallPlugin extends ProvisioningPluginWithOptions implements In
         if (info == null) {
             return;
         }
-        shadedToProducers.put(SbomArtifactRecorder.deriveShadedName(task.getToLocation()), spec.toString());
+        registerShadedProducer(task.getToLocation(), spec);
         sbomGenerator.recordShadedComponent(task.getToLocation(), info.version, null, info.dependencies);
     }
 }

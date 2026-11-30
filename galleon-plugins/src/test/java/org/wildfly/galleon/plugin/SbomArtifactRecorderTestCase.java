@@ -844,6 +844,24 @@ public class SbomArtifactRecorderTestCase {
     }
 
     @Test
+    public void doNotRecordCachedArtifactInSbom() throws Exception {
+        final Path outputFile = installBase.resolve("sbom.cdx.json");
+        final SbomArtifactRecorder recorder = createRecorder(outputFile, "json", false);
+
+        final MavenArtifact artifact = mavenArtifact("org.wildfly.core", "wildfly-launcher", "31.0.0.Final");
+        final MavenArtifact tool = mavenArtifact("org.wildfly.galleon-plugins", "wildfly-config-gen", "8.1.0.Final");
+        tool.addMetadata(SKIP_IN_SBOM, "true");
+
+        recorder.record(artifact, createArtifactFile("modules/launcher/wildfly-launcher-31.0.0.Final.jar"));
+        recorder.cache(tool, createArtifactFile("external/wildfly-config-gen-8.1.0.Final.jar"));
+        recorder.writeManifest();
+
+        final Bom bom = new JsonParser().parse(outputFile.toFile());
+        assertNotNull(findComponent(bom, "wildfly-launcher"));
+        assertNull(findComponent(bom, "wildfly-config-gen"));
+    }
+
+    @Test
     public void componetFilterArtifactExclusion() throws Exception {
         final String cpe = "cpe:2.3:a:wildfly:wildfly:40.0.0:*:*:*:*:*:*:*";
         final Path confJar = createProductConfJar(
