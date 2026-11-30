@@ -101,6 +101,22 @@ public class ArtifactsTxtRecorder implements ArtifactRecorder {
     public void recordExtractedJar(MavenArtifact artifact, Path target) throws MavenUniverseException, IOException {
         cache(artifact, artifact.getPath());
     }
+
+    /**
+     * {@inheritDoc}
+     *
+     * <p>A provisioning tool is not part of the distribution but is needed to update the installation,
+     * its JAR is copied into the cache directory.</p>
+     */
+    @Override
+    public void recordToolDependency(MavenArtifact artifact) throws IOException {
+        try {
+            cache(artifact, artifact.getPath());
+        } catch (MavenUniverseException e) {
+            throw new IOException("Failed to cache provisioning tool " + artifact, e);
+        }
+    }
+
     /**
      * {@inheritDoc}
      *
