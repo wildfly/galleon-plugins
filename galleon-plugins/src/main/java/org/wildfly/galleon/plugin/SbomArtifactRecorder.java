@@ -46,10 +46,15 @@ import java.util.HashMap;
 import org.cyclonedx.Version;
 import org.cyclonedx.exception.GeneratorException;
 import org.cyclonedx.model.Bom;
+import org.cyclonedx.model.BomReference;
+import org.cyclonedx.model.Component;
+import org.cyclonedx.model.Dependency;
+import org.wildfly.galleon.plugin.ComponentsFilter.Placement;
 import org.jboss.galleon.MessageWriter;
 import org.jboss.galleon.universe.maven.MavenArtifact;
 import org.jboss.galleon.universe.maven.MavenUniverseException;
 
+import static org.wildfly.galleon.plugin.WfInstallPlugin.INCOMPLETE_COORDS_IN_SBOM;
 import static org.wildfly.galleon.plugin.WfInstallPlugin.SKIP_IN_SBOM;
 
 /**
@@ -92,6 +97,8 @@ public class SbomArtifactRecorder implements ArtifactRecorder {
     private LicenseSource licenseSource;
     private Version schemaVersion;
     private String productCpe;
+    private String componentName;
+    private String componentPurl;
 
     private final List<RecordedArtifact> recorded = new ArrayList<>();
     private final List<ShadedComponent> shaded = new ArrayList<>();
@@ -101,6 +108,8 @@ public class SbomArtifactRecorder implements ArtifactRecorder {
     private final Set<ArtifactCoords> shadedDependencyCoords = new HashSet<>();
     /** Resolved JAR paths for embedded-SBOM detection. */
     private final Map<ArtifactCoords, Path> resolvedJarPaths = new LinkedHashMap<>();
+    /** Frameworks (keyed by purl) and the bom-refs of the components they provide, filled by {@link #buildModel}. */
+    private final Map<String, FrameworkProvides> frameworks = new LinkedHashMap<>();
     private final MessageWriter log;
     private final ComponentsFilter filter;
     private final Map<ArtifactCoords, MavenArtifact> mavenArtifacts = new HashMap<>();
@@ -148,6 +157,28 @@ public class SbomArtifactRecorder implements ArtifactRecorder {
      */
     public void setProductCpe(String cpe) {
         this.productCpe = cpe != null && !cpe.isBlank() ? cpe : null;
+    }
+
+    /**
+     * Overrides the {@code name} of the SBOM's main component (by default the product
+     * name read from the distribution, e.g. {@code WildFly}). This gives the installation
+     * an organization-specific identity.
+     *
+     * @param name the component name to force, or {@code null} to use the product name
+     */
+    public void setComponentName(String name) {
+        this.componentName = name != null && !name.isBlank() ? name : null;
+    }
+
+    /**
+     * Overrides the {@code purl} (and therefore the {@code bom-ref}) of the SBOM's main
+     * component (by default {@code pkg:generic/<product>@<version>}). This gives the
+     * installation a stable identity that application SBOMs can reference.
+     *
+     * @param purl the package URL to force, or {@code null} to use the product purl
+     */
+    public void setComponentPurl(String purl) {
+        this.componentPurl = purl != null && !purl.isBlank() ? purl : null;
     }
 
     @Override
@@ -213,6 +244,7 @@ public class SbomArtifactRecorder implements ArtifactRecorder {
                 .licenseSource(licenseSource)
                 .render();
         mergeEmbeddedSboms(bom);
+        addFrameworks(bom);
         try {
             if (!Files.exists(outputPath.getParent())) {
                 Files.createDirectories(outputPath.getParent());
@@ -242,6 +274,7 @@ public class SbomArtifactRecorder implements ArtifactRecorder {
      */
     private AssemblyComponents buildModel(ProductRelease release) {
         final AssemblyComponents model = new AssemblyComponents();
+        frameworks.clear();
         // Provisioning records a flat artifact inventory, not a resolved transitive
         // dependency graph, so every component's dependencies are unknown and must
         // not be declared as empty leaf entries in the CycloneDX dependency graph.
@@ -249,12 +282,16 @@ public class SbomArtifactRecorder implements ArtifactRecorder {
             if (isShadedOnly(ra.coords())) {
                 continue;
             }
-            if (filter.includeMavenArtifact(mavenArtifacts.get(ra.coords()), release)) {
+            final Placement placement = filter.placeMavenArtifact(mavenArtifacts.get(ra.coords()), release);
+            if (placement.included()) {
                 model.addComponent(PackageComponent.of(ra.coords(), ra.archivePath(), ra.hash(), false));
+                provide(placement, ra.coords().toPurl().toString());
             }
         }
         for (ShadedComponent sc : shaded) {
-            if (filter.includeShaded(sc.name(), release)) {
+            final Placement placement = filter.placeShaded(sc.name(), release);
+            if (placement.included()) {
+                provide(placement, new GenericPackageRef(sc.name(), sc.version()).toPurl().toString());
                 final List<AssemblyComponent> nested = new ArrayList<>(sc.deps().size());
                 for (ArtifactCoords dep : sc.deps()) {
                     nested.add(PackageComponent.of(dep, null, null, false));
@@ -266,6 +303,74 @@ public class SbomArtifactRecorder implements ArtifactRecorder {
         }
         model.setMetadata(buildMetadata(release));
         return model;
+    }
+
+    /** Remembers that the component identified by {@code bomRef} is provided by the placement's framework, if any. */
+    private void provide(Placement placement, String bomRef) {
+        final FrameworkInfo framework = placement.framework();
+        if (framework != null) {
+            frameworks.computeIfAbsent(framework.getPurl(), k -> new FrameworkProvides(framework)).provided().add(bomRef);
+        }
+    }
+
+    /** A framework and the bom-refs of the components it provides. */
+    private record FrameworkProvides(FrameworkInfo info, Set<String> provided) {
+        FrameworkProvides(FrameworkInfo info) {
+            this(info, new java.util.TreeSet<>());
+        }
+    }
+
+    /**
+     * Adds each framework as an excluded {@code framework} component. The
+     * framework {@code provides} the components it contributes, the main
+     * component depends on the framework rather than directly on these components.
+     */
+    private void addFrameworks(Bom bom) {
+        if (frameworks.isEmpty()) {
+            return;
+        }
+        final String mainRef = bom.getMetadata().getComponent().getBomRef();
+        Dependency main = null;
+        if (bom.getDependencies() != null) {
+            for (Dependency d : bom.getDependencies()) {
+                if (mainRef.equals(d.getRef())) {
+                    main = d;
+                    break;
+                }
+            }
+        }
+        if (main == null) {
+            main = new Dependency(mainRef);
+            bom.addDependency(main);
+        }
+        final List<Dependency> mainDeps = new ArrayList<>();
+        if (main.getDependencies() != null) {
+            mainDeps.addAll(main.getDependencies());
+        }
+        for (FrameworkProvides fp : frameworks.values()) {
+            final FrameworkInfo info = fp.info();
+            final Component framework = new Component();
+            framework.setType(Component.Type.FRAMEWORK);
+            framework.setBomRef(info.getPurl());
+            framework.setName(info.getName());
+            framework.setPublisher(info.getPublisher());
+            framework.setVersion(info.getVersion());
+            framework.setPurl(info.getPurl());
+            framework.setCpe(info.getCpe());
+            framework.setScope(Component.Scope.EXCLUDED);
+            bom.addComponent(framework);
+
+            final Dependency dep = new Dependency(info.getPurl());
+            for (String ref : fp.provided()) {
+                dep.addProvides(new BomReference(ref));
+            }
+            bom.addDependency(dep);
+
+            mainDeps.removeIf(d -> fp.provided().contains(d.getRef()));
+            mainDeps.add(new Dependency(info.getPurl()));
+        }
+        mainDeps.sort(java.util.Comparator.comparing(Dependency::getRef));
+        main.setDependencies(mainDeps);
     }
 
     /**
@@ -311,6 +416,13 @@ public class SbomArtifactRecorder implements ArtifactRecorder {
             md.setProjectArtifactId("wildfly");
             md.setMainComponentPurl("pkg:generic/wildfly");
         }
+        // Configured identity overrides whatever was derived from the distribution.
+        if (componentName != null) {
+            md.setProjectArtifactId(componentName);
+        }
+        if (componentPurl != null) {
+            md.setMainComponentPurl(componentPurl);
+        }
         return md;
     }
 
@@ -323,7 +435,7 @@ public class SbomArtifactRecorder implements ArtifactRecorder {
         return new GenericPackageRef(slug(name), slug(version)).toPurl().toString();
     }
 
-    private static String slug(String value) {
+    static String slug(String value) {
         return value.trim().toLowerCase(Locale.ROOT)
                 .replaceAll("\\s+", "-")
                 .replaceAll("[^a-z0-9.+_-]", "");
@@ -574,6 +686,11 @@ public class SbomArtifactRecorder implements ArtifactRecorder {
     }
 
     private static boolean toRecord(MavenArtifact artifact) {
+        // An artifact with incomplete coordinates is always recorded, the filter decides where it is
+        // reported (or if it is skipped) once the release, and its CPE, is known.
+        if (artifact.getMetadata().containsKey(INCOMPLETE_COORDS_IN_SBOM)) {
+            return true;
+        }
         String skip = artifact.getMetadata().get(SKIP_IN_SBOM);
         return skip == null || skip.equals("false");
     }
