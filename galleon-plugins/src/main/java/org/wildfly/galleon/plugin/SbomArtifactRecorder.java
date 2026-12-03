@@ -322,8 +322,9 @@ public class SbomArtifactRecorder implements ArtifactRecorder {
 
     /**
      * Adds each framework as an excluded {@code framework} component. The
-     * framework {@code provides} the components it contributes, the main
-     * component depends on the framework rather than directly on these components.
+     * framework {@code provides} the components it contributes. The main
+     * component depends on the framework, in addition to its dependencies on
+     * all the components of the SBOM, including the provided ones.
      */
     private void addFrameworks(Bom bom) {
         if (frameworks.isEmpty()) {
@@ -366,7 +367,6 @@ public class SbomArtifactRecorder implements ArtifactRecorder {
             }
             bom.addDependency(dep);
 
-            mainDeps.removeIf(d -> fp.provided().contains(d.getRef()));
             mainDeps.add(new Dependency(info.getPurl()));
         }
         mainDeps.sort(java.util.Comparator.comparing(Dependency::getRef));
