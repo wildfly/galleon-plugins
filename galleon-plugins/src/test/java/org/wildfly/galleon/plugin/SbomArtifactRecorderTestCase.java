@@ -955,12 +955,72 @@ public class SbomArtifactRecorderTestCase {
                 .filter(d -> mainRef.equals(d.getRef())).findFirst().get();
         final List<String> mainDeps = main.getDependencies().stream().map(d -> d.getRef()).toList();
         assertTrue(mainDeps.contains("pkg:generic/xp@7.0.0.final"));
-        assertFalse(mainDeps.contains("pkg:maven/org.foo/bar@1.0.0.Final"));
+        assertTrue(mainDeps.contains("pkg:maven/org.foo/bar@1.0.0.Final"));
         assertTrue(mainDeps.contains("pkg:maven/org.wildfly.core/wildfly-launcher@31.0.0.Final"));
 
         final org.cyclonedx.model.Dependency fwDep = bom.getDependencies().stream()
                 .filter(d -> "pkg:generic/xp@7.0.0.final".equals(d.getRef())).findFirst().get();
         assertEquals(List.of("pkg:maven/org.foo/bar@1.0.0.Final"),
+                fwDep.getProvides().stream().map(r -> r.getRef()).toList());
+    }
+
+    @Test
+    public void componentProvidedByUserSelectionFramework() throws Exception {
+        final String cpe = "cpe:2.3:a:wildfly:wildfly:40.0.0:*:*:*:*:*:*:*";
+        final Path confJar = createProductConfJar(
+                "modules/system/layers/base/org/jboss/as/product/main/wildfly-feature-pack-product-conf-40.0.0.Final.jar",
+                "WildFly", "40.0.0.Final", "WildFly", "40.0.0.Final-01", cpe);
+        final MavenArtifact confArtifact =
+                mavenArtifact("org.wildfly", "wildfly-feature-pack-product-conf", "40.0.0.Final");
+        confArtifact.setExtension("jar");
+        confArtifact.setPath(confJar);
+        final MavenArtifact artifact = mavenArtifact("org.wildfly.core", "wildfly-launcher", "31.0.0.Final");
+        final MavenArtifact driver = mavenArtifact("com.acme", "driver", "1.0.0");
+        driver.addMetadata("user-selected", "true");
+        final Path target = createArtifactFile("modules/launcher/wildfly-launcher-31.0.0.Final.jar");
+        final Path driverTarget = createArtifactFile("modules/driver/driver-1.0.0.jar");
+        final Path outputFile = installBase.resolve("sbom.cdx.json");
+
+        final FrameworkInfo userSelection = FrameworkInfo.ofUserSelection("40.0.0.Final");
+        final SbomArtifactRecorder recorder = createRecorder(outputFile, "json", false, new ComponentsFilter(){
+            @Override
+            public Placement placeMavenArtifact(MavenArtifact artifact, SbomArtifactRecorder.ProductRelease release) {
+                return artifact.getMetadata().containsKey("user-selected")
+                        ? Placement.framework(userSelection) : Placement.PRODUCT;
+            }
+
+            @Override
+            public Placement placeShaded(String shadedName, SbomArtifactRecorder.ProductRelease release) {
+                return Placement.PRODUCT;
+            }
+        });
+        recorder.record(confArtifact, confJar);
+        recorder.record(artifact, target);
+        recorder.record(driver, driverTarget);
+        recorder.writeManifest();
+
+        final Bom bom = new JsonParser().parse(outputFile.toFile());
+        final String mainRef = bom.getMetadata().getComponent().getBomRef();
+
+        final Component framework = findComponent(bom, FrameworkInfo.USER_SELECTION_NAME);
+        assertNotNull(framework);
+        assertEquals(Component.Type.FRAMEWORK, framework.getType());
+        assertEquals(Component.Scope.EXCLUDED, framework.getScope());
+        assertNull(framework.getCpe());
+        assertNotNull(findComponent(bom, "driver"));
+
+        // Same graph as any other framework: the main component depends on the framework
+        // and on all the components, including the provided one.
+        final org.cyclonedx.model.Dependency main = bom.getDependencies().stream()
+                .filter(d -> mainRef.equals(d.getRef())).findFirst().get();
+        final List<String> mainDeps = main.getDependencies().stream().map(d -> d.getRef()).toList();
+        assertTrue(mainDeps.contains(framework.getBomRef()));
+        assertTrue(mainDeps.contains("pkg:maven/com.acme/driver@1.0.0"));
+        assertTrue(mainDeps.contains("pkg:maven/org.wildfly.core/wildfly-launcher@31.0.0.Final"));
+
+        final org.cyclonedx.model.Dependency fwDep = bom.getDependencies().stream()
+                .filter(d -> framework.getBomRef().equals(d.getRef())).findFirst().get();
+        assertEquals(List.of("pkg:maven/com.acme/driver@1.0.0"),
                 fwDep.getProvides().stream().map(r -> r.getRef()).toList());
     }
 
@@ -1011,12 +1071,12 @@ public class SbomArtifactRecorderTestCase {
         assertEquals(2, shaded.getComponents().size());
         assertNotNull(findComponent(bom, "eap-client"));
 
-        // The main component depends on the framework, and directly on the product shaded component only.
+        // The main component depends on the framework, and on all the components, including the provided one.
         final org.cyclonedx.model.Dependency main = bom.getDependencies().stream()
                 .filter(d -> mainRef.equals(d.getRef())).findFirst().get();
         final List<String> mainDeps = main.getDependencies().stream().map(d -> d.getRef()).toList();
         assertTrue(mainDeps.contains("pkg:generic/xp@7.0.0.final"));
-        assertFalse(mainDeps.contains("pkg:generic/xp-client@7.0.0.Final"));
+        assertTrue(mainDeps.contains("pkg:generic/xp-client@7.0.0.Final"));
         assertTrue(mainDeps.contains("pkg:generic/eap-client@1.0.0.Final"));
 
         // The framework provides the shaded component, and only it.
