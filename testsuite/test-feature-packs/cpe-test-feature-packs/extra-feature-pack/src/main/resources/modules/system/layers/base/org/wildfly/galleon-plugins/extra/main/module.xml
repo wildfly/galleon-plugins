@@ -15,4 +15,15 @@
     <resource-root path="."/>
     <artifact name="${org.wildfly.common:wildfly-common}"/>
   </resources>
+
+  <dependencies>
+    <!-- a JDK platform module: not provisioned, contributes no artifact -->
+    <module name="java.xml"/>
+    <!-- reaches, and re-exports, the product module's artifact through an alias -->
+    <module name="org.wildfly.galleon-plugins.product-alias" export="true"/>
+    <!-- mutual dependency with extra-b: a 2-node cycle, so neither module's
+         artifact is stranded (unreachable from the SBOM root by walking
+         dependencies) -->
+    <module name="org.wildfly.galleon-plugins.extra-b"/>
+  </dependencies>
 </module>
