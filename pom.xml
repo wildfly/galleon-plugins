@@ -670,6 +670,7 @@ SPDX-License-Identifier: Apache-2.0</inlineHeader>
             <exclude>dco.txt</exclude>
             <exclude>**/*.package</exclude>
             <exclude>**/META-INF/services/*</exclude>
+            <exclude>.superpowers/**</exclude>
           </excludes>
           <mapping>
             <java>SLASHSTAR_STYLE</java>
