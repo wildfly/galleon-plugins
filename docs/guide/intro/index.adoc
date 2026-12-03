@@ -358,6 +358,78 @@ If the manifest lacks `JBoss-Product-Release-Name` or `-Version`, or no matching
 plugin falls back to the provisioned product module manifest described under _Main component_ above; failing
 that — or in SBOM-only mode, where that file is not installed — the generic `wildfly` fallback is used.
 
+##### Dependencies (JBoss Modules)
+
+The SBOM's `dependencies` graph is derived from the installed `module.xml` files, not from Maven
+dependencies. Provisioning records a flat artifact inventory; what relates those artifacts at runtime is the
+JBoss Modules configuration, and that information exists only in `module.xml` — it is not present in any
+artifact, which is why the provisioning plugin is the only thing able to record it.
+
+Three facts are recorded:
+
+* **`dependsOn`** — each artifact of a module depends on the other artifacts of that module and on the
+artifacts of the modules it depends on. A dependency module that contributes no artifact of its own (an
+alias, an aggregator, or one whose artifacts were filtered out of the SBOM) is passed through to its own
+dependencies, so the chain is not broken by a module that merely forwards.
+* **`jboss-modules:module`** — a component property naming the module (`name:slot`) that owns the artifact,
+so consumers can group artifacts by module. An artifact belonging to several modules carries one property
+per owner.
+* **`jboss-modules:exports`** — a component property, one per bom-ref of an artifact the owning module
+re-exports.
+
+Artifacts that belong to no module — those copied by a task, such as `bin/client` JARs or `jboss-modules.jar`
+— carry no `jboss-modules:module` property, and get no `dependencies` entry at all. That absence is
+deliberate: an empty entry would assert that they have no dependencies, when the truth is that the plugin
+does not know them.
+
+Only top-level components take part. Nesting in CycloneDX is containment, not dependency, so an artifact
+shaded inside another is reached through its parent in the component tree and is neither an endpoint of the
+graph nor a carrier of these properties.
+
+###### Visibility is not transitive
+
+JBoss Modules visibility does not propagate: a module seeing another does not thereby see what that one
+depends on, only what it *re-exports*. A consumer reconstructing the classes visible to an artifact must
+therefore read
+
+  dependsOn(a) ∪ ⋃ exports(d) for each d in dependsOn(a)
+
+and not the transitive closure of `dependsOn`, which would wildly over-state visibility.
+
+A dependency counts as re-exported when it declares `export="true"`, *or* when its `<exports>` element lists
+at least one include. The `export` attribute is only the default action of a path filter, so a dependency
+with `export="false"` and an explicit include list does re-export those paths. Re-export is recorded at
+module granularity: a dependency re-exporting only some of a module's packages is recorded as re-exporting
+that module's artifacts.
+
+Read transitively, the graph *over-approximates* the classes visible to an artifact — but only among the
+artifacts present in this SBOM. Three gaps cannot be represented: a module absent from the provisioned set
+(an optional dependency, a JDK platform module), a module whose artifacts were all filtered out, and a
+resource root that is not a Maven artifact. `<imports>` filters and `services="import|export"` are not
+modelled. Over-approximation is the intended direction, since a consumer using the graph for reachability
+would otherwise report genuinely reachable code as unreachable.
+
+###### The main component's direct dependencies
+
+The main component depends on every top-level component in a *source* strongly connected component of the
+graph — that is, one that no edge enters from a different SCC. On an acyclic graph every SCC is a single
+node, so this selects exactly the components nothing else depends on.
+
+It differs where there are cycles, and WildFly has real ones: ActiveMQ Artemis and
+`org.wildfly.extension.messaging-activemq` declare each other, as do `org.jboss.narayana.rts` and
+`org.wildfly.extension.rts`. No member of a cycle has in-degree zero, so a plain in-degree-zero rule would
+name none of them, and a cycle that nothing outside points into would be listed in `components` yet be
+unreachable by walking `dependencies` from `metadata.component`. Every member of a source SCC is named
+rather than one representative, because within a cycle there is no first element.
+
+Cycles remain in the output as genuine cyclic `dependsOn` entries; CycloneDX imposes no acyclicity
+constraint, and consumers walking the graph must tolerate them.
+
+NOTE: In SBOM-only mode module overrides are not resolved. A normal provision resolves which feature-pack's
+`module.xml` wins before the module is recorded, but SBOM-only generation walks every `module.xml` of every
+package of every feature-pack, so where two feature-packs define the same module, the dependencies and
+re-exports recorded for it are those of whichever was read last. The artifact inventory is unaffected.
+
 ##### Feature-pack identity (frameworks)
 
 IMPORTANT: Everything described in this section only makes sense when a CPE is set at the server level, that is

@@ -9,6 +9,8 @@ import java.io.OutputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
+import java.util.Set;
+import java.util.stream.Collectors;
 import java.util.jar.Attributes;
 import java.util.jar.JarOutputStream;
 import java.util.jar.Manifest;
@@ -17,10 +19,12 @@ import java.util.zip.GZIPInputStream;
 import dev.cyberstamp.maven.assembly.sbom.SchemaVersions;
 import org.cyclonedx.model.Bom;
 import org.cyclonedx.model.Component;
+import org.cyclonedx.model.Dependency;
 import org.cyclonedx.model.component.evidence.Occurrence;
 import org.cyclonedx.parsers.JsonParser;
 import org.cyclonedx.parsers.XmlParser;
 import org.jboss.galleon.DefaultMessageWriter;
+import org.jboss.galleon.MessageWriter;
 import org.jboss.galleon.universe.maven.MavenArtifact;
 import org.jboss.galleon.util.IoUtils;
 import org.junit.Before;
@@ -611,6 +615,47 @@ public class SbomArtifactRecorderTestCase {
                 jbossClient.getComponents().stream().anyMatch(c -> "guava".equals(c.getName())));
     }
 
+    /**
+     * An artifact that is both a module resource and shaded-only (nested under a
+     * shading component, never independently record()ed) must not carry
+     * {@value SbomArtifactRecorder#MODULE_PROPERTY} on its nested copy. The nested
+     * copy is built by {@code buildModel} with no properties, and
+     * {@code addModuleExportProperties}/module-property assignment only reaches
+     * top-level components (indexed from {@code bom.getComponents()}), so this is a
+     * structural guarantee today; this test pins it against future refactoring.
+     */
+    @Test
+    public void moduleResourceArtifactShadedOnlyHasNoModulePropertyOnNestedCopy() throws Exception {
+        final Path outputFile = installBase.resolve("sbom.cdx.json");
+        final SbomArtifactRecorder recorder = createRecorder(outputFile, "json");
+
+        final MavenArtifact shadedDep = mavenArtifact("org.jboss.xnio", "xnio-api", "3.8.16.Final");
+
+        // xnio-api is a resource of a module...
+        recorder.recordModule(new JBossModule("org.jboss.xnio:main", List.of(shadedDep), List.of()));
+        // ...but only reachable through cache() + a shaded component, never
+        // record()ed independently, so it is shaded-only: excluded from the top
+        // level and emitted only as a nested copy of jboss-client.
+        recorder.cache(shadedDep, createArtifactFile("external/xnio-api-3.8.16.Final.jar"));
+        recorder.recordShadedComponent("bin/client/jboss-client.jar", "42.0.0",
+                createArtifactFile("bin/client/jboss-client.jar"), List.of(shadedDep));
+
+        recorder.writeManifest();
+
+        final Bom bom = new JsonParser().parse(outputFile.toFile());
+        assertTrue("xnio-api should NOT be a top-level component (shaded-only)",
+                bom.getComponents().stream().noneMatch(c -> "xnio-api".equals(c.getName())));
+        final Component jbossClient = findComponent(bom, "jboss-client");
+        assertNotNull("jboss-client should be top-level", jbossClient);
+        assertNotNull("jboss-client should have nested components", jbossClient.getComponents());
+        final Component nested = jbossClient.getComponents().stream()
+                .filter(c -> "xnio-api".equals(c.getName()))
+                .findFirst().orElse(null);
+        assertNotNull("xnio-api should be nested under jboss-client", nested);
+        assertTrue("the nested copy must not carry " + SbomArtifactRecorder.MODULE_PROPERTY,
+                nested.getProperties() == null || nested.getProperties().isEmpty());
+    }
+
     @Test
     public void toolDependencyExcludedFromSbom() throws Exception {
         final Path outputFile = installBase.resolve("sbom.cdx.json");
@@ -1192,6 +1237,305 @@ public class SbomArtifactRecorderTestCase {
         assertEquals(1, bom.getComponents().size());
         final Component shaded = findComponent(bom, "jboss-cli-client");
         assertNull(shaded);
+    }
+
+    @Test
+    public void moduleArtifactDependsOnArtifactsOfDependencyModules() throws Exception {
+        final MavenArtifact a = mavenArtifact("org.test", "a", "1.0");
+        final MavenArtifact b = mavenArtifact("org.test", "b", "1.0");
+        final Bom bom = writeModules(List.of(a, b), new IncludeAllComponentsFilter(),
+                new JBossModule("org.a:main", List.of(a), List.of("org.b:main")),
+                new JBossModule("org.b:main", List.of(b), List.of()));
+
+        assertEquals(Set.of(ref(b)), dependsOn(bom, ref(a)));
+        // b belongs to a module with no dependencies: its dependencies are known to be none
+        assertEquals(Set.of(), dependsOn(bom, ref(b)));
+    }
+
+    @Test
+    public void artifactsOfTheSameModuleDependOnEachOther() throws Exception {
+        final MavenArtifact a = mavenArtifact("org.test", "a", "1.0");
+        final MavenArtifact b = mavenArtifact("org.test", "b", "1.0");
+        final Bom bom = writeModules(List.of(a, b), new IncludeAllComponentsFilter(),
+                new JBossModule("org.m:main", List.of(a, b), List.of()));
+
+        assertEquals(Set.of(ref(b)), dependsOn(bom, ref(a)));
+        assertEquals(Set.of(ref(a)), dependsOn(bom, ref(b)));
+    }
+
+    @Test
+    public void dependencyOnAliasReachesTheTargetModuleArtifacts() throws Exception {
+        final MavenArtifact a = mavenArtifact("org.test", "a", "1.0");
+        final MavenArtifact b = mavenArtifact("org.test", "b", "1.0");
+        final Bom bom = writeModules(List.of(a, b), new IncludeAllComponentsFilter(),
+                new JBossModule("org.a:main", List.of(a), List.of("org.alias:main")),
+                new JBossModule("org.alias:main", List.of(), List.of("org.b:main")),
+                new JBossModule("org.b:main", List.of(b), List.of()));
+
+        assertEquals(Set.of(ref(b)), dependsOn(bom, ref(a)));
+    }
+
+    @Test
+    public void dependencyOnUnprovisionedModuleIsIgnored() throws Exception {
+        final MavenArtifact a = mavenArtifact("org.test", "a", "1.0");
+        final Bom bom = writeModules(List.of(a), new IncludeAllComponentsFilter(),
+                new JBossModule("org.a:main", List.of(a), List.of("java.xml:main", "org.optional:main")));
+
+        assertEquals(Set.of(), dependsOn(bom, ref(a)));
+    }
+
+    @Test
+    public void dependencyOnModuleWithFilteredOutArtifactsReachesItsDependencies() throws Exception {
+        final MavenArtifact a = mavenArtifact("org.test", "a", "1.0");
+        final MavenArtifact b = mavenArtifact("org.test", "b", "1.0");
+        final MavenArtifact c = mavenArtifact("org.test", "c", "1.0");
+        final ComponentsFilter excludeB = new IncludeAllComponentsFilter() {
+            @Override
+            public Placement placeMavenArtifact(MavenArtifact artifact, SbomArtifactRecorder.ProductRelease release) {
+                return "b".equals(artifact.getArtifactId()) ? Placement.EXCLUDED : Placement.PRODUCT;
+            }
+        };
+        final Bom bom = writeModules(List.of(a, b, c), excludeB,
+                new JBossModule("org.a:main", List.of(a), List.of("org.b:main")),
+                new JBossModule("org.b:main", List.of(b), List.of("org.c:main")),
+                new JBossModule("org.c:main", List.of(c), List.of()));
+
+        assertNull("filtered-out artifact must not be in the SBOM", findComponent(bom, "b"));
+        assertEquals(Set.of(ref(c)), dependsOn(bom, ref(a)));
+    }
+
+    @Test
+    public void cycleOfModulesWithoutArtifactsIsTraversedOnce() throws Exception {
+        final MavenArtifact a = mavenArtifact("org.test", "a", "1.0");
+        final MavenArtifact b = mavenArtifact("org.test", "b", "1.0");
+        final Bom bom = writeModules(List.of(a, b), new IncludeAllComponentsFilter(),
+                new JBossModule("org.a:main", List.of(a), List.of("org.x:main")),
+                new JBossModule("org.x:main", List.of(), List.of("org.y:main")),
+                new JBossModule("org.y:main", List.of(), List.of("org.x:main", "org.b:main")),
+                new JBossModule("org.b:main", List.of(b), List.of()));
+
+        assertEquals(Set.of(ref(b)), dependsOn(bom, ref(a)));
+    }
+
+    @Test
+    public void lastRecordedModuleDefinitionWins() throws Exception {
+        final MavenArtifact a = mavenArtifact("org.test", "a", "1.0");
+        final MavenArtifact b = mavenArtifact("org.test", "b", "1.0");
+        final MavenArtifact c = mavenArtifact("org.test", "c", "1.0");
+        final Bom bom = writeModules(List.of(a, b, c), new IncludeAllComponentsFilter(),
+                new JBossModule("org.b:main", List.of(b), List.of()),
+                new JBossModule("org.c:main", List.of(c), List.of()),
+                new JBossModule("org.a:main", List.of(a), List.of("org.b:main")),
+                // an overriding feature-pack's definition of org.a
+                new JBossModule("org.a:main", List.of(a), List.of("org.c:main")));
+
+        assertEquals(Set.of(ref(c)), dependsOn(bom, ref(a)));
+    }
+
+    @Test
+    public void productComponentDependsOnlyOnArtifactsNoOtherArtifactDependsOn() throws Exception {
+        final MavenArtifact a = mavenArtifact("org.test", "a", "1.0");
+        final MavenArtifact b = mavenArtifact("org.test", "b", "1.0");
+        final Bom bom = writeModules(List.of(a, b), new IncludeAllComponentsFilter(),
+                new JBossModule("org.a:main", List.of(a), List.of("org.b:main")),
+                new JBossModule("org.b:main", List.of(b), List.of()));
+
+        final String mainRef = bom.getMetadata().getComponent().getBomRef();
+        assertEquals(Set.of(ref(a)), dependsOn(bom, mainRef));
+    }
+
+    /**
+     * One fixture for the three rules of the {@value SbomArtifactRecorder#EXPORTS_PROPERTY}
+     * property: a module lists the artifacts of the dependencies it re-exports
+     * (c for b) and not of those it does not (f for c); the listing follows
+     * re-exporting dependencies transitively (e for b); and a module that
+     * re-exports nothing carries no property, whether it has dependencies (g)
+     * or none (f).
+     */
+    @Test
+    public void moduleArtifactListsReexportedArtifactsTransitively() throws Exception {
+        final MavenArtifact b = mavenArtifact("org.test", "b", "1.0");
+        final MavenArtifact c = mavenArtifact("org.test", "c", "1.0");
+        final MavenArtifact e = mavenArtifact("org.test", "e", "1.0");
+        final MavenArtifact f = mavenArtifact("org.test", "f", "1.0");
+        final MavenArtifact g = mavenArtifact("org.test", "g", "1.0");
+        final Bom bom = writeModules(List.of(b, c, e, f, g), new IncludeAllComponentsFilter(),
+                new JBossModule("org.b:main", List.of(b), List.of("org.c:main"), Set.of("org.c:main")),
+                new JBossModule("org.c:main", List.of(c), List.of("org.e:main", "org.f:main"), Set.of("org.e:main")),
+                new JBossModule("org.e:main", List.of(e), List.of()),
+                new JBossModule("org.f:main", List.of(f), List.of()),
+                new JBossModule("org.g:main", List.of(g), List.of("org.e:main")));
+
+        assertEquals(Set.of(ref(c), ref(e)), exports(findComponent(bom, "b")));
+        assertEquals(Set.of(ref(e)), exports(findComponent(bom, "c")));
+        assertTrue(exports(findComponent(bom, "g")).isEmpty());
+        assertTrue(exports(findComponent(bom, "f")).isEmpty());
+    }
+
+    @Test
+    public void reexportThroughAliasReachesTheTargetModuleArtifacts() throws Exception {
+        final MavenArtifact b = mavenArtifact("org.test", "b", "1.0");
+        final MavenArtifact c = mavenArtifact("org.test", "c", "1.0");
+        final Bom bom = writeModules(List.of(b, c), new IncludeAllComponentsFilter(),
+                new JBossModule("org.b:main", List.of(b), List.of("org.alias:main"), Set.of("org.alias:main")),
+                new JBossModule("org.alias:main", List.of(), List.of("org.c:main"), Set.of("org.c:main")),
+                new JBossModule("org.c:main", List.of(c), List.of()));
+
+        assertEquals(Set.of(ref(c)), exports(findComponent(bom, "b")));
+    }
+
+    @Test
+    public void reexportOfFilteredOutArtifactsReachesTheirReexports() throws Exception {
+        final MavenArtifact b = mavenArtifact("org.test", "b", "1.0");
+        final MavenArtifact c = mavenArtifact("org.test", "c", "1.0");
+        final MavenArtifact e = mavenArtifact("org.test", "e", "1.0");
+        final MavenArtifact f = mavenArtifact("org.test", "f", "1.0");
+        final ComponentsFilter excludeC = new IncludeAllComponentsFilter() {
+            @Override
+            public Placement placeMavenArtifact(MavenArtifact artifact, SbomArtifactRecorder.ProductRelease release) {
+                return "c".equals(artifact.getArtifactId()) ? Placement.EXCLUDED : Placement.PRODUCT;
+            }
+        };
+        final Bom bom = writeModules(List.of(b, c, e, f), excludeC,
+                new JBossModule("org.b:main", List.of(b), List.of("org.c:main"), Set.of("org.c:main")),
+                new JBossModule("org.c:main", List.of(c), List.of("org.e:main", "org.f:main"), Set.of("org.e:main")),
+                new JBossModule("org.e:main", List.of(e), List.of()),
+                new JBossModule("org.f:main", List.of(f), List.of()));
+
+        assertEquals(Set.of(ref(e)), exports(findComponent(bom, "b")));
+    }
+
+    @Test
+    public void mutualReexportDoesNotListAModulesOwnArtifacts() throws Exception {
+        final MavenArtifact a1 = mavenArtifact("org.test", "a1", "1.0");
+        final MavenArtifact a2 = mavenArtifact("org.test", "a2", "1.0");
+        final MavenArtifact b1 = mavenArtifact("org.test", "b1", "1.0");
+        final Bom bom = writeModules(List.of(a1, a2, b1), new IncludeAllComponentsFilter(),
+                new JBossModule("org.a:main", List.of(a1, a2), List.of("org.b:main"), Set.of("org.b:main")),
+                new JBossModule("org.b:main", List.of(b1), List.of("org.a:main"), Set.of("org.a:main")));
+
+        assertEquals(Set.of(ref(b1)), exports(findComponent(bom, "a1")));
+    }
+
+    @Test
+    public void artifactOutsideAnyModuleHasNoModuleProperty() throws Exception {
+        final MavenArtifact a = mavenArtifact("org.test", "a", "1.0");
+        final Bom bom = writeModules(List.of(a), new IncludeAllComponentsFilter());
+
+        assertTrue(moduleIds(findComponent(bom, "a")).isEmpty());
+    }
+
+    @Test
+    public void everyArtifactOfAMultiArtifactModuleCarriesTheModuleId() throws Exception {
+        final MavenArtifact a1 = mavenArtifact("org.test", "a1", "1.0");
+        final MavenArtifact a2 = mavenArtifact("org.test", "a2", "1.0");
+        final Bom bom = writeModules(List.of(a1, a2), new IncludeAllComponentsFilter(),
+                new JBossModule("org.a:main", List.of(a1, a2), List.of()));
+
+        assertEquals(Set.of("org.a:main"), moduleIds(findComponent(bom, "a1")));
+        assertEquals(Set.of("org.a:main"), moduleIds(findComponent(bom, "a2")));
+    }
+
+    @Test
+    public void artifactOfSeveralModulesCarriesEachModuleIdAndIsWarnedAbout() throws Exception {
+        final MavenArtifact a = mavenArtifact("org.test", "a", "1.0");
+        final CapturingMessageWriter messages = new CapturingMessageWriter();
+        final Bom bom = writeModules(List.of(a), new IncludeAllComponentsFilter(), messages,
+                new JBossModule("org.a:main", List.of(a), List.of()),
+                new JBossModule("org.b:main", List.of(a), List.of()));
+
+        assertEquals(Set.of("org.a:main", "org.b:main"), moduleIds(findComponent(bom, "a")));
+        assertTrue(messages.printed.stream().anyMatch(m -> m.contains("is a resource of more than one module")));
+    }
+
+    /**
+     * An artifact filtered out of the BOM gets no {@value SbomArtifactRecorder#MODULE_PROPERTY}
+     * property recorded for it at all, so the multi-owner warning must not fire for it either:
+     * it would otherwise describe a property that was never written.
+     */
+    @Test
+    public void multiOwnerWarningDoesNotFireForAnArtifactFilteredOutOfTheBom() throws Exception {
+        final MavenArtifact a = mavenArtifact("org.test", "a", "1.0");
+        final ComponentsFilter excludeA = new IncludeAllComponentsFilter() {
+            @Override
+            public Placement placeMavenArtifact(MavenArtifact artifact, SbomArtifactRecorder.ProductRelease release) {
+                return "a".equals(artifact.getArtifactId()) ? Placement.EXCLUDED : Placement.PRODUCT;
+            }
+        };
+        final CapturingMessageWriter messages = new CapturingMessageWriter();
+        final Bom bom = writeModules(List.of(a), excludeA, messages,
+                new JBossModule("org.a:main", List.of(a), List.of()),
+                new JBossModule("org.b:main", List.of(a), List.of()));
+
+        assertNull(findComponent(bom, "a"));
+        assertTrue(messages.printed.stream().noneMatch(m -> m.contains("is a resource of more than one module")));
+    }
+
+    private static Set<String> exports(Component component) {
+        if (component.getProperties() == null) {
+            return Set.of();
+        }
+        return component.getProperties().stream()
+                .filter(p -> SbomArtifactRecorder.EXPORTS_PROPERTY.equals(p.getName()))
+                .map(org.cyclonedx.model.Property::getValue)
+                .collect(Collectors.toSet());
+    }
+
+    private static Set<String> moduleIds(Component component) {
+        if (component.getProperties() == null) {
+            return Set.of();
+        }
+        return component.getProperties().stream()
+                .filter(p -> SbomArtifactRecorder.MODULE_PROPERTY.equals(p.getName()))
+                .map(org.cyclonedx.model.Property::getValue)
+                .collect(Collectors.toSet());
+    }
+
+    private Bom writeModules(List<MavenArtifact> artifacts, ComponentsFilter filter, JBossModule... modules)
+            throws Exception {
+        return writeModules(artifacts, filter, new DefaultMessageWriter(), modules);
+    }
+
+    private Bom writeModules(List<MavenArtifact> artifacts, ComponentsFilter filter, MessageWriter messageWriter,
+            JBossModule... modules) throws Exception {
+        final Path outputFile = installBase.resolve("sbom.cdx.json");
+        final SbomArtifactRecorder recorder = new SbomArtifactRecorder(installBase, outputFile, "json", false, false,
+                filter, messageWriter);
+        for (MavenArtifact artifact : artifacts) {
+            recorder.record(artifact, null);
+        }
+        for (JBossModule module : modules) {
+            recorder.recordModule(module);
+        }
+        recorder.writeManifest();
+        return new JsonParser().parse(outputFile.toFile());
+    }
+
+    /** A {@link MessageWriter} test double that records every {@link #print(CharSequence)} call. */
+    private static final class CapturingMessageWriter extends DefaultMessageWriter {
+        final List<String> printed = new java.util.ArrayList<>();
+
+        @Override
+        public void print(Throwable cause, CharSequence message) {
+            printed.add(String.valueOf(message));
+        }
+    }
+
+    private static String ref(MavenArtifact artifact) {
+        return "pkg:maven/" + artifact.getGroupId() + "/" + artifact.getArtifactId() + "@" + artifact.getVersion();
+    }
+
+    /**
+     * Returns the refs the given component depends on, or {@code null} when the
+     * BOM has no dependency entry for it.
+     */
+    private static Set<String> dependsOn(Bom bom, String ref) {
+        return bom.getDependencies().stream()
+                .filter(d -> ref.equals(d.getRef()))
+                .findFirst()
+                .map(d -> d.getDependencies() == null ? Set.<String>of()
+                        : d.getDependencies().stream().map(Dependency::getRef).collect(Collectors.toSet()))
+                .orElse(null);
     }
 
     private Path createStagedProductManifest(String slot, String name, String version, String cpe) throws Exception {

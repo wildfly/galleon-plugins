@@ -15,13 +15,16 @@ import java.nio.file.Path;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.HashSet;
 import java.util.HexFormat;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.TreeSet;
 import java.util.jar.Attributes;
 import java.util.jar.JarFile;
 import java.util.jar.Manifest;
@@ -36,6 +39,9 @@ import dev.cyberstamp.maven.assembly.sbom.BomMerger;
 import dev.cyberstamp.maven.assembly.sbom.BomReader;
 import dev.cyberstamp.maven.assembly.sbom.BomRenderer;
 import dev.cyberstamp.maven.assembly.sbom.BomWriter;
+import dev.cyberstamp.maven.assembly.sbom.ComponentId;
+import dev.cyberstamp.maven.assembly.sbom.ComponentProperty;
+import dev.cyberstamp.maven.assembly.sbom.DependencyEdge;
 import dev.cyberstamp.maven.assembly.sbom.GenericPackageRef;
 import dev.cyberstamp.maven.assembly.sbom.LicenseSource;
 import dev.cyberstamp.maven.assembly.sbom.PackageComponent;
@@ -49,6 +55,7 @@ import org.cyclonedx.model.Bom;
 import org.cyclonedx.model.BomReference;
 import org.cyclonedx.model.Component;
 import org.cyclonedx.model.Dependency;
+import org.cyclonedx.model.Property;
 import org.wildfly.galleon.plugin.ComponentsFilter.Placement;
 import org.jboss.galleon.MessageWriter;
 import org.jboss.galleon.universe.maven.MavenArtifact;
@@ -73,11 +80,52 @@ import static org.wildfly.galleon.plugin.WfInstallPlugin.SKIP_IN_SBOM;
  * <p>A dependency that appears only inside a shaded JAR (never recorded
  * independently) is not emitted as a top-level component; it survives only as a
  * nested child of the shaded component.</p>
+ *
+ * <p>JBoss Modules modules recorded via {@link #recordModule} contribute the
+ * dependency graph: an artifact of a module depends on the other artifacts of
+ * that module and on the artifacts of the modules it depends on. A dependency
+ * module contributing no artifact to the SBOM (an alias, an aggregator, or one
+ * whose artifacts were all filtered out) is passed through to its own
+ * dependencies. Artifacts that are not part of any module (e.g. copied by a
+ * task) have unknown dependencies.</p>
+ *
+ * <p>Read transitively, the graph over-approximates the classes visible to
+ * each artifact at runtime — but only among the artifacts present in this
+ * SBOM. It cannot represent what a dependency contributes when that module is
+ * absent from the {@code modules} map (an optional dependency, one that was
+ * not provisioned, or a JDK platform module), when all of a module's
+ * artifacts were filtered out of the SBOM, or when a module resource root is
+ * not a Maven artifact (no component to point at) — each of these contributes
+ * nothing to the recorded graph. {@code <imports>} path filters and
+ * {@code services="import"}/{@code services="export"} are not modelled
+ * either.</p>
+ *
+ * <p>Re-exports are recorded as {@value #EXPORTS_PROPERTY} properties: each
+ * artifact of a module carries one per bom-ref of an artifact the module
+ * re-exports, transitively along the dependencies it re-exports — those
+ * declared {@code export="true"} or whose {@code <exports>} element lists at
+ * least one {@code <include>} or {@code <include-set>} (an alias re-exports
+ * its target). The classes visible to an artifact at runtime are then those
+ * of its {@code dependsOn} entries plus their {@value #EXPORTS_PROPERTY}
+ * values, before import/export path filters.</p>
+ *
+ * <p>Each top-level component of a module's artifact carries a
+ * {@value #MODULE_PROPERTY} property naming that module, so a consumer can
+ * group artifacts by module. An artifact owned by more than one module
+ * (possible for feature packs other than WildFly's) carries one such
+ * property per owning module. An artifact that is not a resource of any
+ * module (e.g. copied by a task) carries none.</p>
  */
 public class SbomArtifactRecorder implements ArtifactRecorder {
 
     private static final String MAIN_GROUP_ID = "org.wildfly.galleon-plugins";
     private static final String MAIN_ARTIFACT_ID = "wildfly-galleon-plugins";
+
+    /** Name of the component property listing the bom-refs of the artifacts its module re-exports. */
+    public static final String EXPORTS_PROPERTY = "jboss-modules:exports";
+
+    /** Name of the component property naming the id of a module an artifact is a resource of. */
+    public static final String MODULE_PROPERTY = "jboss-modules:module";
 
     /** A recorded/cached Maven artifact awaiting model assembly. */
     private record RecordedArtifact(ArtifactCoords coords, String archivePath,
@@ -113,6 +161,8 @@ public class SbomArtifactRecorder implements ArtifactRecorder {
     private final MessageWriter log;
     private final ComponentsFilter filter;
     private final Map<ArtifactCoords, MavenArtifact> mavenArtifacts = new HashMap<>();
+    /** Recorded modules by identity; the last recorded definition wins. */
+    private final Map<String, JBossModule> modules = new LinkedHashMap<>();
     public SbomArtifactRecorder(Path stagedDir, Path outputPath, String format, boolean prettyPrint, boolean compress,
             ComponentsFilter filter,
             MessageWriter log) {
@@ -233,6 +283,11 @@ public class SbomArtifactRecorder implements ArtifactRecorder {
     }
 
     @Override
+    public void recordModule(JBossModule module) {
+        modules.put(module.id(), module);
+    }
+
+    @Override
     public void writeManifest() throws IOException {
         // Enrich and render through the shared core pipeline: the jar locator
         // enables shaded-artifact detection (e.g. angus-core inside angus-mail),
@@ -245,6 +300,7 @@ public class SbomArtifactRecorder implements ArtifactRecorder {
                 .render();
         mergeEmbeddedSboms(bom);
         addFrameworks(bom);
+        addModuleExportProperties(bom);
         try {
             if (!Files.exists(outputPath.getParent())) {
                 Files.createDirectories(outputPath.getParent());
@@ -275,19 +331,33 @@ public class SbomArtifactRecorder implements ArtifactRecorder {
     private AssemblyComponents buildModel(ProductRelease release) {
         final AssemblyComponents model = new AssemblyComponents();
         frameworks.clear();
-        // Provisioning records a flat artifact inventory, not a resolved transitive
-        // dependency graph, so every component's dependencies are unknown and must
-        // not be declared as empty leaf entries in the CycloneDX dependency graph.
+        // Dependencies come from module.xml only: an artifact that belongs to a
+        // module has its dependencies known (possibly none); any other artifact's
+        // dependencies are unknown and must not be declared as an empty leaf entry
+        // in the CycloneDX dependency graph.
+        final Map<ArtifactCoords, List<String>> moduleIdsByCoords = moduleIdsByCoords();
+        // One entry per recorded artifact at most, so size it up front rather
+        // than rehashing it a dozen times on a full distribution.
+        final Map<ArtifactCoords, ComponentId> idsByCoords = new HashMap<>((int) (recorded.size() / 0.75f) + 1);
         for (RecordedArtifact ra : recorded) {
             if (isShadedOnly(ra.coords())) {
                 continue;
             }
             final Placement placement = filter.placeMavenArtifact(mavenArtifacts.get(ra.coords()), release);
             if (placement.included()) {
-                model.addComponent(PackageComponent.of(ra.coords(), ra.archivePath(), ra.hash(), false));
+                final List<String> owningModules = moduleIdsByCoords.get(ra.coords());
+                final PackageComponent component = PackageComponent.of(ra.coords(), ra.archivePath(), ra.hash(),
+                        owningModules != null)
+                        .withProperties(moduleProperties(owningModules));
+                model.addComponent(component);
                 provide(placement, ra.coords().toPurl().toString());
+                // Copies of one artifact are merged into one component when rendered,
+                // so an edge to or from any of them resolves to the merged component.
+                idsByCoords.putIfAbsent(ra.coords(), component.id());
             }
         }
+        warnMultiOwnerArtifacts(moduleIdsByCoords, idsByCoords.keySet());
+        addModuleDependencyEdges(model, idsByCoords);
         for (ShadedComponent sc : shaded) {
             final Placement placement = filter.placeShaded(sc.name(), release);
             if (placement.included()) {
@@ -371,6 +441,254 @@ public class SbomArtifactRecorder implements ArtifactRecorder {
         }
         mainDeps.sort(java.util.Comparator.comparing(Dependency::getRef));
         main.setDependencies(mainDeps);
+    }
+
+    /**
+     * Maps the coordinates of each artifact that is a resource of at least one
+     * module to the ids of the modules that own it, in module-recording order.
+     * An artifact owned by more than one module (possible for feature packs
+     * other than WildFly's) keeps every owning module id: {@code idsByCoords}
+     * also merges those modules' dependency edges into one component in that
+     * case.
+     */
+    private Map<ArtifactCoords, List<String>> moduleIdsByCoords() {
+        final Map<ArtifactCoords, List<String>> result = new LinkedHashMap<>();
+        for (JBossModule module : modules.values()) {
+            for (MavenArtifact artifact : module.artifacts()) {
+                // Multi-owner artifacts are the exception, so one slot is enough.
+                final List<String> ids = result.computeIfAbsent(toCoords(artifact), k -> new ArrayList<>(1));
+                if (!ids.contains(module.id())) {
+                    ids.add(module.id());
+                }
+            }
+        }
+        return result;
+    }
+
+    /**
+     * Logs a warning for each multi-owner artifact that actually made it into
+     * the SBOM. {@code moduleIdsByCoords} is built from every module's
+     * artifacts regardless of the component filter, so an artifact filtered
+     * out of the BOM (and for which no {@value #MODULE_PROPERTY} property is
+     * ever recorded) must not be warned about.
+     *
+     * @param moduleIdsByCoords every module-resource artifact's owning module ids
+     * @param coordsInBom the coordinates of artifacts that were actually recorded
+     */
+    private void warnMultiOwnerArtifacts(Map<ArtifactCoords, List<String>> moduleIdsByCoords,
+            Set<ArtifactCoords> coordsInBom) {
+        for (Map.Entry<ArtifactCoords, List<String>> entry : moduleIdsByCoords.entrySet()) {
+            if (entry.getValue().size() > 1 && coordsInBom.contains(entry.getKey())) {
+                log.print("WARNING: " + entry.getKey().toPurl() + " is a resource of more than one module "
+                        + entry.getValue() + "; recording a " + MODULE_PROPERTY + " property for each.");
+            }
+        }
+    }
+
+    /**
+     * Builds the {@value #MODULE_PROPERTY} properties naming the given owning
+     * module ids, or an empty list when {@code moduleIds} is {@code null}
+     * (the artifact is not a resource of any module).
+     */
+    private static List<ComponentProperty> moduleProperties(List<String> moduleIds) {
+        if (moduleIds == null) {
+            return List.of();
+        }
+        final List<ComponentProperty> properties = new ArrayList<>(moduleIds.size());
+        for (String moduleId : moduleIds) {
+            properties.add(new ComponentProperty(MODULE_PROPERTY, moduleId));
+        }
+        return properties;
+    }
+
+    /**
+     * Adds an edge from each artifact of each module to every other artifact of
+     * that module and to the artifacts visible through the module's
+     * dependencies (see {@link #collectDependencyArtifacts}).
+     */
+    private void addModuleDependencyEdges(AssemblyComponents model, Map<ArtifactCoords, ComponentId> idsByCoords) {
+        for (JBossModule module : modules.values()) {
+            final List<ComponentId> members = componentIds(module, idsByCoords);
+            if (members.isEmpty()) {
+                continue;
+            }
+            addEdges(model, members, dependencyTargets(module, members, idsByCoords));
+        }
+    }
+
+    /**
+     * Returns the components an artifact of the module depends on: the module's
+     * own components and those visible through its dependencies. A module
+     * without dependencies yields its members as they are, so the walk's
+     * collections are allocated only when there is something to walk.
+     */
+    private Collection<ComponentId> dependencyTargets(JBossModule module, List<ComponentId> members,
+            Map<ArtifactCoords, ComponentId> idsByCoords) {
+        if (module.dependencies().isEmpty()) {
+            return members;
+        }
+        final Set<ComponentId> targets = new LinkedHashSet<>(members);
+        final Set<String> visited = new HashSet<>();
+        visited.add(module.id());
+        for (String dependency : module.dependencies()) {
+            collectDependencyArtifacts(dependency, idsByCoords, visited, targets);
+        }
+        return targets;
+    }
+
+    /** Adds an edge from each member to every target other than itself. */
+    private static void addEdges(AssemblyComponents model, List<ComponentId> members,
+            Collection<ComponentId> targets) {
+        for (ComponentId member : members) {
+            for (ComponentId target : targets) {
+                if (!member.equals(target)) {
+                    model.addDependencyEdge(new DependencyEdge(member, target));
+                }
+            }
+        }
+    }
+
+    /**
+     * Collects the components of a dependency module's artifacts. A module that
+     * contributes none (an alias, an aggregator, or one whose artifacts were all
+     * filtered out) is passed through to its own dependencies. A module that was
+     * not provisioned (an optional dependency, a JDK platform module) contributes
+     * nothing.
+     *
+     * <p>Recursive rather than iterative: recursion depth is bounded by the
+     * number of modules (~490 for WildFly) and {@code visited} prevents
+     * revisiting a module, so there is no practical risk of stack overflow.</p>
+     */
+    private void collectDependencyArtifacts(String moduleId, Map<ArtifactCoords, ComponentId> idsByCoords,
+            Set<String> visited, Set<ComponentId> targets) {
+        if (!visited.add(moduleId)) {
+            return;
+        }
+        final JBossModule module = modules.get(moduleId);
+        if (module == null) {
+            return;
+        }
+        final List<ComponentId> members = componentIds(module, idsByCoords);
+        if (!members.isEmpty()) {
+            targets.addAll(members);
+            return;
+        }
+        for (String dependency : module.dependencies()) {
+            collectDependencyArtifacts(dependency, idsByCoords, visited, targets);
+        }
+    }
+
+    /**
+     * Adds an {@value #EXPORTS_PROPERTY} property to each top-level component of
+     * a module's artifact for each artifact the module re-exports (see
+     * {@link #collectReexportedArtifacts}). Module artifacts are top-level
+     * components, whose bom-ref is their purl.
+     */
+    private void addModuleExportProperties(Bom bom) {
+        // Indexing every component is worth it only if some module re-exports something.
+        if (bom.getComponents() == null || !anyModuleExports()) {
+            return;
+        }
+        final List<Component> components = bom.getComponents();
+        final Map<String, Component> componentsByRef = new HashMap<>((int) (components.size() / 0.75f) + 1);
+        for (Component component : components) {
+            componentsByRef.put(component.getBomRef(), component);
+        }
+        final Map<Component, Set<String>> exportsByComponent = new LinkedHashMap<>();
+        for (JBossModule module : modules.values()) {
+            if (module.exports().isEmpty()) {
+                continue;
+            }
+            final Set<String> exported = new TreeSet<>();
+            final Set<String> visited = new HashSet<>();
+            visited.add(module.id());
+            collectReexportedArtifacts(module, componentsByRef, visited, exported);
+            for (MavenArtifact artifact : module.artifacts()) {
+                final String ref = toCoords(artifact).toPurl().toString();
+                final Component component = componentsByRef.get(ref);
+                if (component == null) {
+                    continue;
+                }
+                for (String exportedRef : exported) {
+                    if (!exportedRef.equals(ref)) {
+                        exportsByComponent.computeIfAbsent(component, k -> new TreeSet<>()).add(exportedRef);
+                    }
+                }
+            }
+        }
+        exportsByComponent.forEach(SbomArtifactRecorder::addExportProperties);
+    }
+
+    /** Whether any recorded module re-exports at least one of its dependencies. */
+    private boolean anyModuleExports() {
+        for (JBossModule module : modules.values()) {
+            if (!module.exports().isEmpty()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Appends one {@value #EXPORTS_PROPERTY} property per re-exported bom-ref to
+     * the properties the component already carries.
+     */
+    private static void addExportProperties(Component component, Set<String> refs) {
+        final List<Property> existing = component.getProperties();
+        final List<Property> properties = new ArrayList<>((existing == null ? 0 : existing.size()) + refs.size());
+        if (existing != null) {
+            properties.addAll(existing);
+        }
+        for (String ref : refs) {
+            final Property property = new Property();
+            property.setName(EXPORTS_PROPERTY);
+            property.setValue(ref);
+            properties.add(property);
+        }
+        component.setProperties(properties);
+    }
+
+    /**
+     * Collects the bom-refs of the artifacts a module re-exports: those of each
+     * dependency it declares with {@code export="true"} and, transitively, of
+     * what those re-export. A re-exported module whose artifacts are not in the
+     * SBOM (an alias, or filtered out) contributes only its own re-exports; one
+     * that was not provisioned contributes nothing.
+     *
+     * <p>Recursive rather than iterative: recursion depth is bounded by the
+     * number of modules (~490 for WildFly) and {@code visited} prevents
+     * revisiting a module, so there is no practical risk of stack overflow.</p>
+     */
+    private void collectReexportedArtifacts(JBossModule module, Map<String, Component> componentsByRef,
+            Set<String> visited, Set<String> exported) {
+        for (String exportedId : module.exports()) {
+            if (!visited.add(exportedId)) {
+                continue;
+            }
+            final JBossModule exportedModule = modules.get(exportedId);
+            if (exportedModule == null) {
+                continue;
+            }
+            for (MavenArtifact artifact : exportedModule.artifacts()) {
+                final String ref = toCoords(artifact).toPurl().toString();
+                if (componentsByRef.containsKey(ref)) {
+                    exported.add(ref);
+                }
+            }
+            collectReexportedArtifacts(exportedModule, componentsByRef, visited, exported);
+        }
+    }
+
+    /** Returns the components of a module's artifacts that are in the SBOM. */
+    private static List<ComponentId> componentIds(JBossModule module, Map<ArtifactCoords, ComponentId> idsByCoords) {
+        final List<ComponentId> ids = new ArrayList<>(module.artifacts().size());
+        for (MavenArtifact artifact : module.artifacts()) {
+            final ComponentId id = idsByCoords.get(toCoords(artifact));
+            if (id != null) {
+                ids.add(id);
+            }
+        }
+        return ids;
     }
 
     /**

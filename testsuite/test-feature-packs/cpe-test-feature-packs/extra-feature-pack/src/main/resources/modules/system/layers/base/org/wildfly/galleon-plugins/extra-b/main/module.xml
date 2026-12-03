@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+
+    Copyright The WildFly Authors
+    SPDX-License-Identifier: Apache-2.0
+
+-->
+<module xmlns="urn:jboss:module:1.9" name="org.wildfly.galleon-plugins.extra-b">
+
+  <properties>
+    <property name="jboss.api" value="private"/>
+  </properties>
+
+  <resources>
+    <resource-root path="."/>
+    <artifact name="${org.jboss.logging:jboss-logging}"/>
+  </resources>
+
+  <dependencies>
+    <!-- mutual dependency with extra: a 2-node cycle, so neither module's
+         artifact is stranded (unreachable from the SBOM root by walking
+         dependencies) -->
+    <module name="org.wildfly.galleon-plugins.extra"/>
+  </dependencies>
+</module>
