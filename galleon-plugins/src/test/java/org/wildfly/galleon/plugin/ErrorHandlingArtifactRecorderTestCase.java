@@ -25,6 +25,7 @@ public class ErrorHandlingArtifactRecorderTestCase {
     /** A recorder whose operations always fail, and that counts how often it was called. */
     private static final class FailingRecorder implements ArtifactRecorder {
         int recordCalls;
+        int moduleCalls;
         int writeCalls;
 
         @Override
@@ -39,6 +40,12 @@ public class ErrorHandlingArtifactRecorderTestCase {
 
         @Override
         public void recordExtractedJar(MavenArtifact artifact, Path jarSrc) {
+        }
+
+        @Override
+        public void recordModule(JBossModule module) throws IOException {
+            moduleCalls++;
+            throw new IOException("recordModule failed");
         }
 
         @Override
@@ -82,5 +89,18 @@ public class ErrorHandlingArtifactRecorderTestCase {
 
         assertEquals("delegate must be called only once before being disabled", 1, delegate.recordCalls);
         assertEquals("no manifest should be written after a prior failure", 0, delegate.writeCalls);
+    }
+
+    @Test
+    public void recordModuleFailureIsHandledAndDisablesFurtherRecording() throws Exception {
+        final FailingRecorder delegate = new FailingRecorder();
+        final ErrorHandlingArtifactRecorder recorder = new ErrorHandlingArtifactRecorder(
+                delegate, false, DefaultMessageWriter.getDefaultInstance(), "SBOM generation failed");
+        final JBossModule module = new JBossModule("org.test:main", java.util.List.of(), java.util.List.of());
+
+        recorder.recordModule(module); // fails, downgraded
+        recorder.recordModule(module); // must be skipped, not delegated
+
+        assertEquals("delegate must be called only once before being disabled", 1, delegate.moduleCalls);
     }
 }

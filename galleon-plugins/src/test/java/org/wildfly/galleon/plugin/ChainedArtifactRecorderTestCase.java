@@ -64,6 +64,20 @@ public class ChainedArtifactRecorderTestCase {
     }
 
     @Test
+    public void recordModuleDelegatesToAllRecorders() throws Exception {
+        final RecordingRecorder first = new RecordingRecorder();
+        final RecordingRecorder second = new RecordingRecorder();
+        final ChainedArtifactRecorder chain = new ChainedArtifactRecorder(List.of(first, second));
+
+        final JBossModule module = new JBossModule("org.test:main",
+                List.of(mavenArtifact("org.test", "test-one")), List.of("org.dep:main"));
+        chain.recordModule(module);
+
+        assertEquals(List.of(module), first.modules);
+        assertEquals(List.of(module), second.modules);
+    }
+
+    @Test
     public void writeManifestDelegatesToAllRecorders() throws Exception {
         final RecordingRecorder first = new RecordingRecorder();
         final RecordingRecorder second = new RecordingRecorder();
@@ -88,6 +102,7 @@ public class ChainedArtifactRecorderTestCase {
         final List<RecordedEntry> recorded = new ArrayList<>();
         final List<RecordedEntry> cached = new ArrayList<>();
         final List<MavenArtifact> toolDeps = new ArrayList<>();
+        final List<JBossModule> modules = new ArrayList<>();
         int manifestWriteCount = 0;
 
         @Override
@@ -108,6 +123,11 @@ public class ChainedArtifactRecorderTestCase {
         @Override
         public void recordToolDependency(MavenArtifact artifact) throws IOException {
             toolDeps.add(artifact);
+        }
+
+        @Override
+        public void recordModule(JBossModule module) {
+            modules.add(module);
         }
 
         @Override
