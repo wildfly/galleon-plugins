@@ -49,5 +49,8 @@ local-repo-eap
 
 #OS X index files
 .DS_Store
+# superpowers scratch workspaces, specs and plans
+.superpowers
+docs/superpowers
 /feature-pack-api/nbproject/
 /wildfly-provisioning-plugin/nbproject/
