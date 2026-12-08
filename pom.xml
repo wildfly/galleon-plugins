@@ -90,7 +90,7 @@
     <version.checkstyle>12.1.0</version.checkstyle>
 
     <!-- license-maven-plugin configuration -->
-    <version.com.mycila.license-maven-plugin>3.0</version.com.mycila.license-maven-plugin>
+    <version.com.mycila.license-maven-plugin>5.0.0</version.com.mycila.license-maven-plugin>
     <license.failIfMissing>true</license.failIfMissing>
     <license.failIfUnknown>true</license.failIfUnknown>
 
