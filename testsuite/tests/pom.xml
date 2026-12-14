@@ -76,6 +76,11 @@
       <artifactId>junit</artifactId>
       <scope>test</scope>
     </dependency>
+    <dependency>
+      <groupId>org.cyclonedx</groupId>
+      <artifactId>cyclonedx-core-java</artifactId>
+      <scope>test</scope>
+    </dependency>
   </dependencies>
   <build>
     <plugins>
@@ -431,6 +436,28 @@
               <install-dir>${project.build.directory}/cpe-test</install-dir>
             </configuration>
           </execution>
+          <execution>
+            <id>provision-base-with-extra-sbom-only</id>
+            <goals>
+              <goal>provision</goal>
+            </goals>
+            <phase>compile</phase>
+            <configuration>
+              <plugin-options>
+                <jboss-cyclonedx-only>true</jboss-cyclonedx-only>
+                <jboss-cyclonedx-compress>false</jboss-cyclonedx-compress>
+              </plugin-options>
+              <feature-packs>
+                <feature-pack>
+                  <location>org.wildfly.galleon-plugins:wildfly-galleon-plugins-base-feature-pack-feature-pack:${project.version}</location>
+                </feature-pack>
+                <feature-pack>
+                  <location>org.wildfly.galleon-plugins:wildfly-galleon-plugins-base-feature-pack-extra-feature-pack:${project.version}</location>
+                </feature-pack>
+              </feature-packs>
+              <install-dir>${project.build.directory}/cpe-test-sbom-only</install-dir>
+            </configuration>
+          </execution>
         </executions>
       </plugin>
       <plugin>
@@ -451,6 +478,7 @@
           <systemPropertyVariables>
             <servers.install.root>${project.build.directory}/servers</servers.install.root>
             <server.sbom.install>${project.build.directory}/cpe-test</server.sbom.install>
+            <server.sbom.only.install>${project.build.directory}/cpe-test-sbom-only</server.sbom.only.install>
             <server.sbom.artifact.excluded>aesh</server.sbom.artifact.excluded>
             <server.sbom.artifact.included>wildfly-common</server.sbom.artifact.included>
             <simplistic.maven.repo.home>${maven.repo.local}</simplistic.maven.repo.home>

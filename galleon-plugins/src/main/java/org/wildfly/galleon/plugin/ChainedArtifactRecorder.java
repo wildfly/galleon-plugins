@@ -89,6 +89,18 @@ public class ChainedArtifactRecorder implements ArtifactRecorder {
      * <p>Forwards the call to every delegate in list order.</p>
      */
     @Override
+    public void recordModule(JBossModule module) throws IOException {
+        for (ArtifactRecorder delegate : delegates) {
+            delegate.recordModule(module);
+        }
+    }
+
+    /**
+     * {@inheritDoc}
+     *
+     * <p>Forwards the call to every delegate in list order.</p>
+     */
+    @Override
     public void writeManifest() throws IOException {
         for (ArtifactRecorder delegate : delegates) {
             delegate.writeManifest();

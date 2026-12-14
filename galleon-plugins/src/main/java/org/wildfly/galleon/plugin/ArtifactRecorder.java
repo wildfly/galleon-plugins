@@ -101,6 +101,27 @@ public interface ArtifactRecorder {
     }
 
     /**
+     * Records a provisioned JBoss Modules module: the artifacts it contains and
+     * the modules it depends on.
+     *
+     * <p>Called once per installed {@code module.xml}, after its artifacts have
+     * been recorded. When a module is defined more than once (a feature-pack
+     * overriding another's module), the last recorded definition is normally
+     * the one provisioned, since Galleon resolves module overrides before this
+     * method is called. The exception is SBOM-only generation
+     * ({@code jboss-cyclonedx-only}), which walks every {@code module.xml} of
+     * every package of every feature pack directly, with no override
+     * resolution; there, "last recorded" is feature-pack iteration order and
+     * may not match what normal provisioning would install. The default
+     * implementation ignores the module.</p>
+     *
+     * @param module the module
+     * @throws IOException if an I/O error occurs while recording
+     */
+    default void recordModule(JBossModule module) throws IOException {
+    }
+
+    /**
      * Writes the accumulated artifact manifest to persistent storage.
      *
      * <p>Called once at the end of the provisioning process after all artifacts

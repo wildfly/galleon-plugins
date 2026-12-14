@@ -106,6 +106,18 @@ public class ErrorHandlingArtifactRecorder implements ArtifactRecorder {
     }
 
     @Override
+    public void recordModule(JBossModule module) throws IOException {
+        if (failed) {
+            return;
+        }
+        try {
+            delegate.recordModule(module);
+        } catch (IOException | RuntimeException e) {
+            onFailure(e);
+        }
+    }
+
+    @Override
     public void writeManifest() throws IOException {
         if (failed) {
             return;

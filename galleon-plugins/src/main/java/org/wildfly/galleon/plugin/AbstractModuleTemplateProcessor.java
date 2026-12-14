@@ -6,6 +6,8 @@ package org.wildfly.galleon.plugin;
 
 import java.io.IOException;
 import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Map;
 import nu.xom.Attribute;
 import nu.xom.Element;
@@ -131,6 +133,9 @@ abstract class AbstractModuleTemplateProcessor {
     private final boolean channelArtifactResolution;
     private final boolean requireChannel;
     private final boolean includeIncompleteCoords;
+    // Sized to the module's artifact count by processArtifacts(); a module template
+    // declaring no artifact keeps the shared empty list and allocates nothing.
+    private List<MavenArtifact> moduleArtifacts = List.of();
     AbstractModuleTemplateProcessor(WfInstallPlugin plugin, AbstractArtifactInstaller installer, Path targetPath,
             ModuleTemplate template, Map<String, String> versionProps, boolean channelArtifactResolution,
                        boolean requireChannel, boolean includeIncompleteCoords) {
@@ -196,15 +201,25 @@ abstract class AbstractModuleTemplateProcessor {
             return;
         }
         final int artifactCount = artifacts.size();
+        moduleArtifacts = new ArrayList<>(artifactCount);
         for (int i = 0; i < artifactCount; i++) {
             final ModuleArtifact moduleArtifact = new ModuleArtifact(template, artifacts.get(i), versionProps, getLog(),
                     installer, channelArtifactResolution, requireChannel, includeIncompleteCoords);
             if (moduleArtifact.hasMavenArtifact()) {
                 Path artifactPath = moduleArtifact.getMavenArtifact().getPath();
                 processArtifact(moduleArtifact);
+                moduleArtifacts.add(moduleArtifact.getMavenArtifact());
                 plugin.processSchemas(moduleArtifact.getMavenArtifact().getGroupId(), artifactPath);
             }
         }
+    }
+
+    /**
+     * Returns the resolved Maven artifacts of the module, available after
+     * {@link #process()} and empty before it.
+     */
+    List<MavenArtifact> getModuleArtifacts() {
+        return moduleArtifacts;
     }
 
     protected abstract void processArtifact(ModuleArtifact artifact) throws IOException, MavenUniverseException, ProvisioningException;

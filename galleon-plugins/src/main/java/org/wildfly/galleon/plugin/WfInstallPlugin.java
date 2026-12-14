@@ -1513,6 +1513,18 @@ public class WfInstallPlugin extends ProvisioningPluginWithOptions implements In
         }
         processor.process();
         moduleTemplate.store();
+        if (artifactRecorder.isPresent()) {
+            recordModule(moduleTemplate, processor.getModuleArtifacts(), artifactRecorder.get());
+        }
+    }
+
+    /**
+     * Records a module, with the given recorded artifacts, for the SBOM dependency graph.
+     */
+    private static void recordModule(ModuleTemplate template, List<MavenArtifact> artifacts, ArtifactRecorder recorder)
+            throws IOException {
+        recorder.recordModule(new JBossModule(template.getModuleId(), artifacts, template.getDependencyModuleIds(),
+                template.getExportedModuleIds()));
     }
 
     public void addExampleConfigs(FeaturePackRuntime fp, ExampleFpConfigs exampleConfigs) throws ProvisioningException {
@@ -2035,10 +2047,9 @@ public class WfInstallPlugin extends ProvisioningPluginWithOptions implements In
                 return;
             }
             final Elements artifacts = template.getArtifacts();
-            if (artifacts == null) {
-                return;
-            }
-            for (int i = 0; i < artifacts.size(); i++) {
+            final int artifactCount = artifacts == null ? 0 : artifacts.size();
+            final List<MavenArtifact> moduleArtifacts = new ArrayList<>(artifactCount);
+            for (int i = 0; i < artifactCount; i++) {
                 final AbstractModuleTemplateProcessor.ModuleArtifact moduleArtifact =
                         new AbstractModuleTemplateProcessor.ModuleArtifact(
                                 template, artifacts.get(i), versionProps, log, null,
@@ -2051,11 +2062,15 @@ public class WfInstallPlugin extends ProvisioningPluginWithOptions implements In
                         // Resource JARs are resolved (and downloaded) by recordResolvedResourceJar
                         // so their bundled resources can be inspected.
                         recordResolvedResourceJar(artifact);
+                        moduleArtifacts.add(artifact);
                     } else {
-                        recorder.record(resolveEffectiveVersion(artifact), null);
+                        final MavenArtifact effective = resolveEffectiveVersion(artifact);
+                        recorder.record(effective, null);
+                        moduleArtifacts.add(effective);
                     }
                 }
             }
+            recordModule(template, moduleArtifacts, recorder);
         } catch (ProvisioningException e) {
             throw new IOException("Failed to collect artifacts from module template " + moduleXml, e);
         }
